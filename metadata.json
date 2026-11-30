@@ -1,0 +1,6 @@
+{
+  "name": "Rust Anything",
+  "description": "Native Android software analysis, APK inspection, and Rust transformation platform. Anything In. Rust Out.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

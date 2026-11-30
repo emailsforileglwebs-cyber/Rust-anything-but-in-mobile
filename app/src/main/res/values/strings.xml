@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">Rust Anything</string>
+    <string name="product_full_name">Rust Anything But in Mobile</string>
+    <string name="app_tagline">Anything In. Rust Out.</string>
+    <string name="author_credit">Created by: emailsforileglwebs-cyber</string>
+
+    <string name="nav_home">Home</string>
+    <string name="nav_projects">Projects</string>
+    <string name="nav_transform">Transform</string>
+    <string name="nav_build">Build</string>
+    <string name="nav_settings">Settings</string>
+
+    <string name="cd_crab_logo">Rust Anything coral crab mascot</string>
+    <string name="cd_workbench_banner">Software transformation workbench illustration</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_search">Search projects</string>
+    <string name="cd_clear">Clear input</string>
+    <string name="cd_more_options">More project actions</string>
+</resources>
