@@ -21,16 +21,12 @@ class ExampleRobolectricTest {
   @get:Rule val composeTestRule = createAndroidComposeRule<MainActivity>()
 
   @Test
-  fun `app name matches Rust Anything`() {
+  fun `app branding and five-screen navigation work end to end`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
-    val appName = context.getString(R.string.app_name)
-    assertEquals("Rust Anything", appName)
+    assertEquals("Rust Anything", context.getString(R.string.app_name))
     assertEquals("Created by: emailsforileglwebs-cyber", context.getString(R.string.author_credit))
-  }
 
-  @Test
-  fun `main navigation switches across all five core screens`() {
-    composeTestRule.mainClock.advanceTimeBy(1200)
+    composeTestRule.mainClock.advanceTimeBy(1600)
     composeTestRule.waitForIdle()
 
     composeTestRule.onNodeWithTag("home_screen").assertIsDisplayed()
