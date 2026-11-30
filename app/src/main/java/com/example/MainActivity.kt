@@ -128,6 +128,8 @@ fun RustAnythingAppShell(vm: MainViewModel) {
 
   val isImporting by vm.isImporting.collectAsStateWithLifecycle()
   val importStatus by vm.importStatusMessage.collectAsStateWithLifecycle()
+  val importProgressState by vm.importProgressState.collectAsStateWithLifecycle()
+  val importFailureState by vm.importFailureState.collectAsStateWithLifecycle()
   val isConverting by vm.isConverting.collectAsStateWithLifecycle()
   val conversionProgress by vm.conversionProgress.collectAsStateWithLifecycle()
   val isBuilding by vm.isBuilding.collectAsStateWithLifecycle()
@@ -267,6 +269,8 @@ fun RustAnythingAppShell(vm: MainViewModel) {
                 preferences = prefs,
                 isImporting = isImporting,
                 importStatusMessage = importStatus,
+                importProgress = importProgressState,
+                importFailure = importFailureState,
                 onImportArchiveOrApk = {
                   archiveLauncher.launch(
                     arrayOf(
@@ -282,6 +286,9 @@ fun RustAnythingAppShell(vm: MainViewModel) {
                 onImportSourceFiles = { sourceFilesLauncher.launch(arrayOf("*/*")) },
                 onImportFolder = { folderLauncher.launch(null) },
                 onCancelImport = { vm.cancelImport() },
+                onRetryImport = { vm.retryLastImport { navigateToTab(AppTab.TRANSFORM) } },
+                onClearCacheForRecovery = { vm.clearCacheForImportRecovery() },
+                onDismissImportError = { vm.dismissImportError() },
                 onOpenProject = { id ->
                   vm.selectProject(id)
                   navigateToTab(AppTab.TRANSFORM)

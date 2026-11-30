@@ -44,14 +44,28 @@ class ProjectRepository(context: Context) {
     diagDao.observeDiagnosticsForProject(projectId)
 
   suspend fun importUris(uris: List<Uri>, onProgress: (String) -> Unit): ProjectEntity {
-    val bundle = importer.importFromUris(uris, onProgress)
+    return importUrisDetailed(uris) { onProgress(it.statusMessage) }
+  }
+
+  suspend fun importUrisDetailed(
+    uris: List<Uri>,
+    onProgress: (com.example.data.model.ImportProgressState) -> Unit,
+  ): ProjectEntity {
+    val bundle = importer.importFromUrisDetailed(uris, onProgress)
     projectDao.upsertProject(bundle.project)
     fileDao.insertFiles(bundle.files)
     return bundle.project
   }
 
   suspend fun importTree(treeUri: Uri, onProgress: (String) -> Unit): ProjectEntity {
-    val bundle = importer.importFromTreeUri(treeUri, onProgress)
+    return importTreeDetailed(treeUri) { onProgress(it.statusMessage) }
+  }
+
+  suspend fun importTreeDetailed(
+    treeUri: Uri,
+    onProgress: (com.example.data.model.ImportProgressState) -> Unit,
+  ): ProjectEntity {
+    val bundle = importer.importFromTreeUriDetailed(treeUri, onProgress)
     projectDao.upsertProject(bundle.project)
     fileDao.insertFiles(bundle.files)
     return bundle.project

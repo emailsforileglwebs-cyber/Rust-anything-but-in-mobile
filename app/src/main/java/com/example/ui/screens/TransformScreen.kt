@@ -569,6 +569,13 @@ fun TransformScreen(
                   text = apkReport.originClassification,
                   style = MaterialTheme.typography.bodyMedium,
                 )
+                if (apkReport.largeApkMode) {
+                  Spacer(modifier = Modifier.height(4.dp))
+                  StatusPill(
+                    "Large APK Mode (${formatByteSize(apkReport.originalArchiveBytes)})",
+                    BadgeTone.INFO,
+                  )
+                }
                 apkReport.manifest?.let { m ->
                   Spacer(modifier = Modifier.height(8.dp))
                   Text(
@@ -586,6 +593,21 @@ fun TransformScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )
                 }
+                if (apkReport.abiCompatibilitySummary.isNotBlank()) {
+                  Spacer(modifier = Modifier.height(4.dp))
+                  Text(
+                    text = apkReport.abiCompatibilitySummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                  text =
+                    "Resources: ${apkReport.resourceFileCount} (${formatByteSize(apkReport.resourceTotalBytes)}) • Assets: ${apkReport.assetFileCount} (${formatByteSize(apkReport.assetTotalBytes)})",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
               }
             }
 

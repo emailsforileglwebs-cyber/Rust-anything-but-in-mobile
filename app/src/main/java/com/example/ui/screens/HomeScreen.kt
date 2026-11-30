@@ -49,6 +49,8 @@ import com.example.R
 import com.example.data.local.BuildRunEntity
 import com.example.data.local.ProjectEntity
 import com.example.data.model.DeviceResources
+import com.example.data.model.ImportFailureState
+import com.example.data.model.ImportProgressState
 import com.example.data.model.ProjectFormat
 import com.example.data.model.ToolchainStatus
 import com.example.data.model.UserPreferences
@@ -68,10 +70,15 @@ fun HomeScreen(
   preferences: UserPreferences,
   isImporting: Boolean,
   importStatusMessage: String,
+  importProgress: ImportProgressState? = null,
+  importFailure: ImportFailureState? = null,
   onImportArchiveOrApk: () -> Unit,
   onImportSourceFiles: () -> Unit,
   onImportFolder: () -> Unit,
   onCancelImport: () -> Unit,
+  onRetryImport: () -> Unit = {},
+  onClearCacheForRecovery: () -> Unit = {},
+  onDismissImportError: () -> Unit = {},
   onOpenProject: (String) -> Unit,
   onNavigateToProjects: () -> Unit,
   onNavigateToBuild: () -> Unit,
@@ -140,14 +147,76 @@ fun HomeScreen(
         Spacer(modifier = Modifier.height(14.dp))
 
         if (isImporting) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = importProgress?.stage?.label ?: "Importing Workspace",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.weight(1f),
+            )
+            StatusPill(
+              text = if (importProgress?.isLargeApkMode == true) "Large APK Mode" else "Standard Mode",
+              tone = BadgeTone.CORAL,
+            )
+          }
+          if (importProgress != null && importProgress.fileName.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            val sizeText =
+              if (importProgress.fileSizeBytes > 0L) " • ${formatByteSize(importProgress.fileSizeBytes)}"
+              else ""
+            Text(
+              text = "${importProgress.fileName}$sizeText",
+              style = MaterialTheme.typography.bodySmall,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          Spacer(modifier = Modifier.height(4.dp))
           Text(
             text = importStatusMessage.ifBlank { "Importing workspace..." },
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
-          Spacer(modifier = Modifier.height(6.dp))
-          LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
           Spacer(modifier = Modifier.height(8.dp))
+          Text(
+            text = "Extraction (${importProgress?.extractionPercent ?: 0}%)",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Spacer(modifier = Modifier.height(2.dp))
+          if (importProgress != null && importProgress.extractionPercent > 0) {
+            LinearProgressIndicator(
+              progress = { importProgress.extractionPercent / 100f },
+              modifier = Modifier.fillMaxWidth(),
+            )
+          } else {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+          }
+          Spacer(modifier = Modifier.height(6.dp))
+          Text(
+            text = "Analysis (${importProgress?.analysisPercent ?: 0}%)",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Spacer(modifier = Modifier.height(2.dp))
+          LinearProgressIndicator(
+            progress = { (importProgress?.analysisPercent ?: 0) / 100f },
+            modifier = Modifier.fillMaxWidth(),
+          )
+          if (importProgress != null && (importProgress.totalRamMb > 0L || importProgress.availableStorageMb > 0L)) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+              text =
+                "RAM: ${importProgress.usedRamMb} / ${importProgress.totalRamMb} MB • Free Storage: ${importProgress.availableStorageMb} MB",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Spacer(modifier = Modifier.height(10.dp))
           OutlinedButton(
             onClick = onCancelImport,
             modifier = Modifier.fillMaxWidth().testTag("cancel_import_button"),
@@ -155,6 +224,63 @@ fun HomeScreen(
             Text("Cancel Import")
           }
         } else {
+          if (importFailure != null) {
+            EditorialCard(modifier = Modifier.testTag("import_error_card")) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = importFailure.title,
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.error,
+                  modifier = Modifier.weight(1f),
+                )
+                StatusPill(
+                  text =
+                    when {
+                      importFailure.isZipBomb -> "Blocked"
+                      importFailure.isStorageError -> "Storage"
+                      else -> "Error"
+                    },
+                  tone = BadgeTone.WARNING,
+                )
+              }
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = importFailure.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              Spacer(modifier = Modifier.height(8.dp))
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                if (importFailure.canRetry) {
+                  OutlinedButton(
+                    onClick = onRetryImport,
+                    modifier = Modifier.weight(1f),
+                  ) {
+                    Text("Retry", maxLines = 1)
+                  }
+                }
+                if (importFailure.isStorageError) {
+                  OutlinedButton(
+                    onClick = onClearCacheForRecovery,
+                    modifier = Modifier.weight(1f),
+                  ) {
+                    Text("Free Cache", maxLines = 1)
+                  }
+                }
+                TextButton(onClick = onDismissImportError) {
+                  Text("Dismiss", maxLines = 1)
+                }
+              }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+          }
           Button(
             onClick = onImportArchiveOrApk,
             modifier = Modifier.fillMaxWidth().testTag("import_apk_archive_button"),

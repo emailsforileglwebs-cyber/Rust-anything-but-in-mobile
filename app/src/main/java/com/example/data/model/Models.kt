@@ -185,6 +185,46 @@ data class ManifestSummary(
   val debuggable: Boolean,
 )
 
+enum class ImportStage(val label: String) {
+  IDLE("Idle"),
+  PREFLIGHT("Checking Storage & Format"),
+  EXTRACTING("Streaming Extraction"),
+  ANALYZING_MANIFEST("Inspecting AndroidManifest.xml"),
+  ANALYZING_DEX("Inspecting DEX Bytecode"),
+  ANALYZING_ELF("Inspecting Native ELF Libraries"),
+  ANALYZING_DEPS("Mapping Dependencies & Resources"),
+  CLEANUP("Cleaning Temporary Files"),
+  COMPLETED("Completed"),
+  FAILED("Failed"),
+  CANCELLED("Cancelled"),
+}
+
+data class ImportProgressState(
+  val isLargeApkMode: Boolean = false,
+  val fileName: String = "",
+  val fileSizeBytes: Long = 0L,
+  val stage: ImportStage = ImportStage.PREFLIGHT,
+  val extractionPercent: Int = 0,
+  val analysisPercent: Int = 0,
+  val processedEntries: Int = 0,
+  val extractedEntries: Int = 0,
+  val skippedHeavyEntries: Int = 0,
+  val currentEntry: String = "",
+  val statusMessage: String = "",
+  val usedRamMb: Long = 0L,
+  val totalRamMb: Long = 0L,
+  val availableStorageMb: Long = 0L,
+)
+
+data class ImportFailureState(
+  val title: String,
+  val message: String,
+  val isStorageError: Boolean = false,
+  val isCorruptedArchive: Boolean = false,
+  val isZipBomb: Boolean = false,
+  val canRetry: Boolean = true,
+)
+
 data class ApkInspectionReport(
   val manifest: ManifestSummary?,
   val dexFiles: List<DexSummary>,
@@ -196,6 +236,14 @@ data class ApkInspectionReport(
   val originClassification: String,
   val recommendedStrategy: ApkStrategy,
   val compatibilityNotes: List<String>,
+  val largeApkMode: Boolean = false,
+  val originalArchiveBytes: Long = 0L,
+  val extractedWorkspaceBytes: Long = 0L,
+  val resourceTotalBytes: Long = 0L,
+  val assetTotalBytes: Long = 0L,
+  val skippedHeavyEntryCount: Int = 0,
+  val abiCompatibilitySummary: String = "",
+  val detectedDependencies: List<String> = emptyList(),
 )
 
 data class ToolchainStatus(

@@ -1,6 +1,8 @@
 package com.example.engine.importer
 
+import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -10,9 +12,13 @@ import com.example.data.model.ApkInspectionReport
 import com.example.data.model.ApkStrategy
 import com.example.data.model.ConversionComplexity
 import com.example.data.model.DependencyMapping
+import com.example.data.model.ImportProgressState
+import com.example.data.model.ImportStage
 import com.example.data.model.ProjectFormat
 import com.example.data.model.SourceLanguage
 import com.example.engine.apk.ApkAnalyzer
+import com.example.engine.apk.DexInspector
+import com.example.engine.apk.SelectiveApkStats
 import com.example.engine.converter.DependencyMapper
 import java.io.BufferedInputStream
 import java.io.File
@@ -35,9 +41,67 @@ data class ImportedProjectBundle(
 
 class UniversalImporter(private val context: Context) {
 
+  private fun buildProgressSnapshot(
+    baseDir: File,
+    isLargeApkMode: Boolean,
+    fileName: String,
+    fileSizeBytes: Long,
+    stage: ImportStage,
+    extractionPercent: Int,
+    analysisPercent: Int,
+    processedEntries: Int = 0,
+    extractedEntries: Int = 0,
+    skippedHeavyEntries: Int = 0,
+    currentEntry: String = "",
+    statusMessage: String,
+  ): ImportProgressState {
+    val storageStats = ArchiveExtractor.queryStorageAndMemory(baseDir)
+    val (usedRamMb, totalRamMb) = querySystemRamMb()
+    return ImportProgressState(
+      isLargeApkMode = isLargeApkMode,
+      fileName = fileName,
+      fileSizeBytes = fileSizeBytes,
+      stage = stage,
+      extractionPercent = extractionPercent.coerceIn(0, 100),
+      analysisPercent = analysisPercent.coerceIn(0, 100),
+      processedEntries = processedEntries,
+      extractedEntries = extractedEntries,
+      skippedHeavyEntries = skippedHeavyEntries,
+      currentEntry = currentEntry,
+      statusMessage = statusMessage,
+      usedRamMb = usedRamMb,
+      totalRamMb = totalRamMb,
+      availableStorageMb = storageStats.availableStorageBytes / (1024L * 1024L),
+    )
+  }
+
+  private fun querySystemRamMb(): Pair<Long, Long> {
+    val am = runCatching { context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager }.getOrNull()
+    if (am != null) {
+      val info = ActivityManager.MemoryInfo()
+      runCatching { am.getMemoryInfo(info) }
+      if (info.totalMem > 0L) {
+        val totalMb = info.totalMem / (1024L * 1024L)
+        val usedMb = ((info.totalMem - info.availMem).coerceAtLeast(0L)) / (1024L * 1024L)
+        return usedMb to totalMb
+      }
+    }
+    val rt = Runtime.getRuntime()
+    val totalMb = rt.maxMemory() / (1024L * 1024L)
+    val usedMb = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L) / (1024L * 1024L)
+    return usedMb to totalMb
+  }
+
   suspend fun importFromUris(
     uris: List<Uri>,
     onProgress: (String) -> Unit = {},
+  ): ImportedProjectBundle {
+    return importFromUrisDetailed(uris) { state -> onProgress(state.statusMessage) }
+  }
+
+  suspend fun importFromUrisDetailed(
+    uris: List<Uri>,
+    onDetailedProgress: (ImportProgressState) -> Unit = {},
   ): ImportedProjectBundle =
     withContext(Dispatchers.IO) {
       require(uris.isNotEmpty()) { "No files selected for import." }
@@ -46,108 +110,295 @@ class UniversalImporter(private val context: Context) {
       val projectRoot = File(workspacesRoot, projectId)
       val sourceDir = File(projectRoot, "original").apply { mkdirs() }
       val rustDir = File(projectRoot, "rust_out").apply { mkdirs() }
+      val tempStagingDir = File(context.cacheDir, "import_staging/$projectId").apply { mkdirs() }
 
-      ArchiveExtractor.checkStorageAvailable(projectRoot, 24L * 1024L * 1024L)
+      try {
+        val warnings = mutableListOf<String>()
+        var inferredName = ""
+        var detectedFormat = ProjectFormat.SINGLE_FILE
+        var selectiveStats: SelectiveApkStats? = null
+        var isLargeApkMode = false
+        var actualFileSizeBytes = 0L
+        var displayNameForUi = ""
 
-      val warnings = mutableListOf<String>()
-      var inferredName = ""
-      var detectedFormat = ProjectFormat.SINGLE_FILE
-
-      if (uris.size == 1) {
-        val uri = uris.first()
-        val displayName = resolveDisplayName(uri) ?: "imported_project"
-        inferredName = displayName.substringBeforeLast('.').ifBlank { displayName }
-        onProgress("Inspecting $displayName...")
-
-        val header = readHeaderBytes(uri)
-        val sig = FileIdentifier.sniffSignature(header)
-        val lower = displayName.lowercase()
-
-        when {
-          sig == FileIdentifier.ContainerSignature.ZIP_ARCHIVE ||
-            lower.endsWith(".apk") ||
-            lower.endsWith(".aab") ||
-            lower.endsWith(".zip") ||
-            lower.endsWith(".jar") -> {
-            detectedFormat =
-              when {
-                lower.endsWith(".apk") -> ProjectFormat.APK
-                lower.endsWith(".aab") -> ProjectFormat.AAB
-                else -> ProjectFormat.ARCHIVE_ZIP
-              }
-            onProgress("Streaming extraction of $displayName...")
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-              val report =
-                ArchiveExtractor.extractZipStream(stream, sourceDir) { count, entryName ->
-                  onProgress("Extracted $count entries ($entryName)...")
-                }
-              warnings.addAll(report.rejectedEntries)
-            } ?: throw IllegalStateException("Unable to open input stream for $displayName")
+        if (uris.size == 1) {
+          val uri = uris.first()
+          runCatching {
+            context.contentResolver.takePersistableUriPermission(
+              uri,
+              Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
           }
-          sig == FileIdentifier.ContainerSignature.GZIP_ARCHIVE ||
-            lower.endsWith(".tar.gz") ||
-            lower.endsWith(".tgz") ||
-            lower.endsWith(".gz") -> {
-            val isTarGz = lower.endsWith(".tar.gz") || lower.endsWith(".tgz")
-            detectedFormat = if (isTarGz) ProjectFormat.ARCHIVE_TGZ else ProjectFormat.SINGLE_FILE
-            onProgress("Streaming GZIP decompression...")
-            context.contentResolver.openInputStream(uri)?.use { stream ->
+
+          val (resolvedName, resolvedSize) = resolveDisplayNameAndSize(uri)
+          val displayName = resolvedName ?: "imported_project"
+          displayNameForUi = displayName
+          actualFileSizeBytes = resolvedSize
+          inferredName = displayName.substringBeforeLast('.').ifBlank { displayName }
+
+          val lower = displayName.lowercase()
+          val isApkOrAabName = lower.endsWith(".apk") || lower.endsWith(".aab")
+          isLargeApkMode =
+            isApkOrAabName && actualFileSizeBytes >= ArchiveExtractor.LARGE_APK_THRESHOLD_BYTES
+
+          onDetailedProgress(
+            buildProgressSnapshot(
+              baseDir = projectRoot,
+              isLargeApkMode = isLargeApkMode,
+              fileName = displayName,
+              fileSizeBytes = actualFileSizeBytes,
+              stage = ImportStage.PREFLIGHT,
+              extractionPercent = 0,
+              analysisPercent = 0,
+              statusMessage = "Checking storage and container signature for $displayName...",
+            )
+          )
+
+          ArchiveExtractor.checkStorageAvailable(
+            targetDir = projectRoot,
+            requiredBytesEstimate =
+              if (isLargeApkMode) 48L * 1024L * 1024L else 24L * 1024L * 1024L,
+          )
+
+          val header = readHeaderBytes(uri)
+          val sig = FileIdentifier.sniffSignature(header)
+
+          when {
+            sig == FileIdentifier.ContainerSignature.ZIP_ARCHIVE ||
+              lower.endsWith(".apk") ||
+              lower.endsWith(".aab") ||
+              lower.endsWith(".zip") ||
+              lower.endsWith(".jar") -> {
+              detectedFormat =
+                when {
+                  lower.endsWith(".apk") -> ProjectFormat.APK
+                  lower.endsWith(".aab") -> ProjectFormat.AAB
+                  else -> ProjectFormat.ARCHIVE_ZIP
+                }
+              val useSelectiveApkMode =
+                (detectedFormat == ProjectFormat.APK || detectedFormat == ProjectFormat.AAB) &&
+                  (actualFileSizeBytes >= ArchiveExtractor.LARGE_APK_THRESHOLD_BYTES ||
+                    actualFileSizeBytes < 0L)
+              if (useSelectiveApkMode && actualFileSizeBytes >= ArchiveExtractor.LARGE_APK_THRESHOLD_BYTES) {
+                isLargeApkMode = true
+              }
+
+              val localFile =
+                if (uri.scheme == "file" && uri.path != null) File(uri.path!!).takeIf { it.exists() }
+                else null
+
               val report =
-                if (isTarGz) {
-                  ArchiveExtractor.extractTarStream(stream, sourceDir, gzipped = true) { c, n ->
-                    onProgress("Extracted $c TAR entries ($n)...")
+                if (localFile != null && (detectedFormat == ProjectFormat.APK || detectedFormat == ProjectFormat.AAB)) {
+                  if (localFile.length() > 0L) actualFileSizeBytes = localFile.length()
+                  isLargeApkMode = actualFileSizeBytes >= ArchiveExtractor.LARGE_APK_THRESHOLD_BYTES
+                  ArchiveExtractor.extractLargeApkFile(
+                    apkFile = localFile,
+                    destDir = sourceDir,
+                    selectiveApkMode = isLargeApkMode,
+                  ) { prog ->
+                    onDetailedProgress(
+                      buildProgressSnapshot(
+                        baseDir = projectRoot,
+                        isLargeApkMode = isLargeApkMode,
+                        fileName = displayName,
+                        fileSizeBytes = actualFileSizeBytes,
+                        stage = ImportStage.EXTRACTING,
+                        extractionPercent = prog.percent,
+                        analysisPercent = 0,
+                        processedEntries = prog.processedEntries,
+                        extractedEntries = prog.extractedEntries,
+                        skippedHeavyEntries = prog.skippedEntries,
+                        currentEntry = prog.currentEntry,
+                        statusMessage =
+                          if (isLargeApkMode)
+                            "Large APK selective extraction: ${prog.extractedEntries} kept, ${prog.skippedEntries} media skipped"
+                          else "Extracting ${prog.extractedEntries} entries (${prog.currentEntry})...",
+                      )
+                    )
                   }
                 } else {
-                  ArchiveExtractor.extractSingleGzip(
-                    stream,
-                    sourceDir,
-                    displayName.removeSuffix(".gz").ifBlank { "decompressed_file" },
-                  )
+                  context.contentResolver.openInputStream(uri)?.use { stream ->
+                    ArchiveExtractor.extractZipStream(
+                      inputStream = stream,
+                      destDir = sourceDir,
+                      archiveSizeHintBytes = actualFileSizeBytes,
+                      selectiveApkMode = useSelectiveApkMode,
+                    ) { prog ->
+                      onDetailedProgress(
+                        buildProgressSnapshot(
+                          baseDir = projectRoot,
+                          isLargeApkMode = isLargeApkMode || useSelectiveApkMode,
+                          fileName = displayName,
+                          fileSizeBytes = actualFileSizeBytes,
+                          stage = ImportStage.EXTRACTING,
+                          extractionPercent = prog.percent,
+                          analysisPercent = 0,
+                          processedEntries = prog.processedEntries,
+                          extractedEntries = prog.extractedEntries,
+                          skippedHeavyEntries = prog.skippedEntries,
+                          currentEntry = prog.currentEntry,
+                          statusMessage =
+                            if (isLargeApkMode || useSelectiveApkMode)
+                              "Streaming Large APK: ${prog.extractedEntries} core files, ${prog.skippedEntries} media skipped"
+                            else "Extracted ${prog.extractedEntries} entries (${prog.currentEntry})...",
+                        )
+                      )
+                    }
+                  } ?: throw IllegalStateException("Unable to open input stream for $displayName")
                 }
-              warnings.addAll(report.rejectedEntries)
-            } ?: throw IllegalStateException("Unable to read GZIP stream for $displayName")
-          }
-          sig == FileIdentifier.ContainerSignature.TAR_ARCHIVE || lower.endsWith(".tar") -> {
-            detectedFormat = ProjectFormat.ARCHIVE_TAR
-            onProgress("Streaming TAR archive extraction...")
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-              val report =
-                ArchiveExtractor.extractTarStream(stream, sourceDir, gzipped = false) { c, n ->
-                  onProgress("Extracted $c TAR entries ($n)...")
-                }
-              warnings.addAll(report.rejectedEntries)
-            } ?: throw IllegalStateException("Unable to read TAR stream for $displayName")
-          }
-          else -> {
-            detectedFormat = ProjectFormat.SINGLE_FILE
-            copyUriToFile(uri, ArchiveExtractor.resolveSafeChild(sourceDir, displayName))
-          }
-        }
-      } else {
-        detectedFormat = ProjectFormat.MIXED_PROJECT
-        inferredName = "Imported_${uris.size}_Files"
-        uris.forEachIndexed { idx, uri ->
-          coroutineContext.ensureActive()
-          val name = resolveDisplayName(uri) ?: "file_$idx"
-          onProgress("Copying $name (${idx + 1}/${uris.size})...")
-          copyUriToFile(uri, ArchiveExtractor.resolveSafeChild(sourceDir, name))
-        }
-      }
 
-      finalizeImportAnalysis(
-        projectId = projectId,
-        projectName = inferredName,
-        initialFormat = detectedFormat,
-        sourceDir = sourceDir,
-        rustDir = rustDir,
-        initialWarnings = warnings,
-        onProgress = onProgress,
-      )
+              warnings.addAll(report.rejectedEntries)
+              selectiveStats = report.selectiveStats
+              if (selectiveStats != null && selectiveStats.originalArchiveBytes > 0L) {
+                actualFileSizeBytes = selectiveStats.originalArchiveBytes
+              }
+            }
+            sig == FileIdentifier.ContainerSignature.GZIP_ARCHIVE ||
+              lower.endsWith(".tar.gz") ||
+              lower.endsWith(".tgz") ||
+              lower.endsWith(".gz") -> {
+              val isTarGz = lower.endsWith(".tar.gz") || lower.endsWith(".tgz")
+              detectedFormat = if (isTarGz) ProjectFormat.ARCHIVE_TGZ else ProjectFormat.SINGLE_FILE
+              ArchiveExtractor.checkStorageAvailable(projectRoot, 24L * 1024L * 1024L)
+              onDetailedProgress(
+                buildProgressSnapshot(
+                  baseDir = projectRoot,
+                  isLargeApkMode = false,
+                  fileName = displayName,
+                  fileSizeBytes = actualFileSizeBytes,
+                  stage = ImportStage.EXTRACTING,
+                  extractionPercent = 10,
+                  analysisPercent = 0,
+                  statusMessage = "Streaming GZIP decompression...",
+                )
+              )
+              context.contentResolver.openInputStream(uri)?.use { stream ->
+                val report =
+                  if (isTarGz) {
+                    ArchiveExtractor.extractTarStream(stream, sourceDir, gzipped = true) { c, n ->
+                      onDetailedProgress(
+                        buildProgressSnapshot(
+                          baseDir = projectRoot,
+                          isLargeApkMode = false,
+                          fileName = displayName,
+                          fileSizeBytes = actualFileSizeBytes,
+                          stage = ImportStage.EXTRACTING,
+                          extractionPercent = 50,
+                          analysisPercent = 0,
+                          extractedEntries = c,
+                          currentEntry = n,
+                          statusMessage = "Extracted $c TAR entries ($n)...",
+                        )
+                      )
+                    }
+                  } else {
+                    ArchiveExtractor.extractSingleGzip(
+                      stream,
+                      sourceDir,
+                      displayName.removeSuffix(".gz").ifBlank { "decompressed_file" },
+                    )
+                  }
+                warnings.addAll(report.rejectedEntries)
+              } ?: throw IllegalStateException("Unable to read GZIP stream for $displayName")
+            }
+            sig == FileIdentifier.ContainerSignature.TAR_ARCHIVE || lower.endsWith(".tar") -> {
+              detectedFormat = ProjectFormat.ARCHIVE_TAR
+              ArchiveExtractor.checkStorageAvailable(projectRoot, 24L * 1024L * 1024L)
+              context.contentResolver.openInputStream(uri)?.use { stream ->
+                val report =
+                  ArchiveExtractor.extractTarStream(stream, sourceDir, gzipped = false) { c, n ->
+                    onDetailedProgress(
+                      buildProgressSnapshot(
+                        baseDir = projectRoot,
+                        isLargeApkMode = false,
+                        fileName = displayName,
+                        fileSizeBytes = actualFileSizeBytes,
+                        stage = ImportStage.EXTRACTING,
+                        extractionPercent = 50,
+                        analysisPercent = 0,
+                        extractedEntries = c,
+                        currentEntry = n,
+                        statusMessage = "Extracted $c TAR entries ($n)...",
+                      )
+                    )
+                  }
+                warnings.addAll(report.rejectedEntries)
+              } ?: throw IllegalStateException("Unable to read TAR stream for $displayName")
+            }
+            else -> {
+              detectedFormat = ProjectFormat.SINGLE_FILE
+              ArchiveExtractor.checkStorageAvailable(projectRoot, 16L * 1024L * 1024L)
+              copyUriToFile(uri, ArchiveExtractor.resolveSafeChild(sourceDir, displayName))
+            }
+          }
+        } else {
+          detectedFormat = ProjectFormat.MIXED_PROJECT
+          inferredName = "Imported_${uris.size}_Files"
+          displayNameForUi = inferredName
+          ArchiveExtractor.checkStorageAvailable(projectRoot, 24L * 1024L * 1024L)
+          uris.forEachIndexed { idx, uri ->
+            coroutineContext.ensureActive()
+            val name = resolveDisplayName(uri) ?: "file_$idx"
+            val pct = (((idx + 1).toFloat() / uris.size) * 100f).toInt()
+            onDetailedProgress(
+              buildProgressSnapshot(
+                baseDir = projectRoot,
+                isLargeApkMode = false,
+                fileName = name,
+                fileSizeBytes = 0L,
+                stage = ImportStage.EXTRACTING,
+                extractionPercent = pct,
+                analysisPercent = 0,
+                extractedEntries = idx + 1,
+                currentEntry = name,
+                statusMessage = "Copying $name (${idx + 1}/${uris.size})...",
+              )
+            )
+            copyUriToFile(uri, ArchiveExtractor.resolveSafeChild(sourceDir, name))
+          }
+        }
+
+        finalizeImportAnalysis(
+          projectId = projectId,
+          projectName = inferredName,
+          displayFileName = displayNameForUi.ifBlank { inferredName },
+          archiveSizeBytes = actualFileSizeBytes,
+          isLargeApkMode = isLargeApkMode,
+          selectiveStats = selectiveStats,
+          initialFormat = detectedFormat,
+          sourceDir = sourceDir,
+          rustDir = rustDir,
+          initialWarnings = warnings,
+          onDetailedProgress = onDetailedProgress,
+        )
+      } catch (t: Throwable) {
+        onDetailedProgress(
+          buildProgressSnapshot(
+            baseDir = workspacesRoot,
+            isLargeApkMode = false,
+            fileName = "",
+            fileSizeBytes = 0L,
+            stage = ImportStage.CLEANUP,
+            extractionPercent = 0,
+            analysisPercent = 0,
+            statusMessage = "Cleaning up temporary files...",
+          )
+        )
+        runCatching { projectRoot.deleteRecursively() }
+        throw t
+      } finally {
+        runCatching { tempStagingDir.deleteRecursively() }
+      }
     }
 
-  suspend fun importFromTreeUri(
-    treeUri: Uri,
-    onProgress: (String) -> Unit = {},
+  /**
+   * Direct local APK file import entrypoint used for local file testing and CLI/unit verification
+   * without duplicating large APK archives.
+   */
+  suspend fun importLocalApkFile(
+    apkFile: File,
+    availableStorageOverrideBytes: Long? = null,
+    onDetailedProgress: (ImportProgressState) -> Unit = {},
   ): ImportedProjectBundle =
     withContext(Dispatchers.IO) {
       val projectId = UUID.randomUUID().toString()
@@ -156,91 +407,211 @@ class UniversalImporter(private val context: Context) {
       val sourceDir = File(projectRoot, "original").apply { mkdirs() }
       val rustDir = File(projectRoot, "rust_out").apply { mkdirs() }
 
-      ArchiveExtractor.checkStorageAvailable(projectRoot, 24L * 1024L * 1024L)
+      try {
+        val archiveBytes = apkFile.length()
+        val isLargeApkMode = archiveBytes >= ArchiveExtractor.LARGE_APK_THRESHOLD_BYTES
+        val report =
+          ArchiveExtractor.extractLargeApkFile(
+            apkFile = apkFile,
+            destDir = sourceDir,
+            selectiveApkMode = true,
+            availableStorageOverrideBytes = availableStorageOverrideBytes,
+          ) { prog ->
+            onDetailedProgress(
+              buildProgressSnapshot(
+                baseDir = projectRoot,
+                isLargeApkMode = isLargeApkMode,
+                fileName = apkFile.name,
+                fileSizeBytes = archiveBytes,
+                stage = ImportStage.EXTRACTING,
+                extractionPercent = prog.percent,
+                analysisPercent = 0,
+                processedEntries = prog.processedEntries,
+                extractedEntries = prog.extractedEntries,
+                skippedHeavyEntries = prog.skippedEntries,
+                currentEntry = prog.currentEntry,
+                statusMessage = "Extracting ${prog.currentEntry}...",
+              )
+            )
+          }
 
-      val docId = DocumentsContract.getTreeDocumentId(treeUri)
-      val folderName = docId.substringAfterLast('/').substringAfterLast(':').ifBlank { "FolderProject" }
-      onProgress("Scanning directory tree $folderName...")
+        val format =
+          if (apkFile.name.endsWith(".aab", ignoreCase = true)) ProjectFormat.AAB
+          else ProjectFormat.APK
 
-      val warnings = mutableListOf<String>()
-      var copiedCount = 0
+        finalizeImportAnalysis(
+          projectId = projectId,
+          projectName = apkFile.nameWithoutExtension.ifBlank { apkFile.name },
+          displayFileName = apkFile.name,
+          archiveSizeBytes = archiveBytes,
+          isLargeApkMode = isLargeApkMode,
+          selectiveStats = report.selectiveStats,
+          initialFormat = format,
+          sourceDir = sourceDir,
+          rustDir = rustDir,
+          initialWarnings = report.rejectedEntries.toMutableList(),
+          onDetailedProgress = onDetailedProgress,
+        )
+      } catch (t: Throwable) {
+        runCatching { projectRoot.deleteRecursively() }
+        throw t
+      }
+    }
 
-      fun traverseTree(parentDocId: String, relativePrefix: String) {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-        val projection =
-          arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_SIZE,
+  suspend fun importFromTreeUri(
+    treeUri: Uri,
+    onProgress: (String) -> Unit = {},
+  ): ImportedProjectBundle {
+    return importFromTreeUriDetailed(treeUri) { onProgress(it.statusMessage) }
+  }
+
+  suspend fun importFromTreeUriDetailed(
+    treeUri: Uri,
+    onDetailedProgress: (ImportProgressState) -> Unit = {},
+  ): ImportedProjectBundle =
+    withContext(Dispatchers.IO) {
+      val projectId = UUID.randomUUID().toString()
+      val workspacesRoot = File(context.filesDir, "workspaces").apply { mkdirs() }
+      val projectRoot = File(workspacesRoot, projectId)
+      val sourceDir = File(projectRoot, "original").apply { mkdirs() }
+      val rustDir = File(projectRoot, "rust_out").apply { mkdirs() }
+
+      try {
+        ArchiveExtractor.checkStorageAvailable(projectRoot, 24L * 1024L * 1024L)
+
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        val folderName =
+          docId.substringAfterLast('/').substringAfterLast(':').ifBlank { "FolderProject" }
+        onDetailedProgress(
+          buildProgressSnapshot(
+            baseDir = projectRoot,
+            isLargeApkMode = false,
+            fileName = folderName,
+            fileSizeBytes = 0L,
+            stage = ImportStage.EXTRACTING,
+            extractionPercent = 5,
+            analysisPercent = 0,
+            statusMessage = "Scanning directory tree $folderName...",
           )
-        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-          val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-          val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-          val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-          while (cursor.moveToNext()) {
-            if (copiedCount >= 5000) {
-              warnings.add("Directory import capped at 5,000 files for mobile responsiveness.")
-              break
-            }
-            val childId = cursor.getString(idCol)
-            val childName = cursor.getString(nameCol) ?: "unknown"
-            val mime = cursor.getString(mimeCol) ?: ""
-            // Skip heavyweight build/VCS caches automatically
-            if (
-              childName in setOf(".git", ".gradle", "build", "target", "node_modules", "__pycache__")
-            ) {
-              continue
-            }
-            val relPath = if (relativePrefix.isEmpty()) childName else "$relativePrefix/$childName"
-            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-              traverseTree(childId, relPath)
-            } else {
-              val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-              val destFile =
-                try {
-                  ArchiveExtractor.resolveSafeChild(sourceDir, relPath)
-                } catch (se: SecurityException) {
-                  warnings.add(se.message ?: "Skipped unsafe path $relPath")
-                  continue
+        )
+
+        val warnings = mutableListOf<String>()
+        var copiedCount = 0
+
+        fun traverseTree(parentDocId: String, relativePrefix: String) {
+          val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+          val projection =
+            arrayOf(
+              DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+              DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+              DocumentsContract.Document.COLUMN_MIME_TYPE,
+              DocumentsContract.Document.COLUMN_SIZE,
+            )
+          context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol =
+              cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+              if (copiedCount >= 5000) {
+                warnings.add("Directory import capped at 5,000 files for mobile responsiveness.")
+                break
+              }
+              val childId = cursor.getString(idCol)
+              val childName = cursor.getString(nameCol) ?: "unknown"
+              val mime = cursor.getString(mimeCol) ?: ""
+              if (
+                childName in setOf(".git", ".gradle", "build", "target", "node_modules", "__pycache__")
+              ) {
+                continue
+              }
+              val relPath = if (relativePrefix.isEmpty()) childName else "$relativePrefix/$childName"
+              if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                traverseTree(childId, relPath)
+              } else {
+                val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                val destFile =
+                  try {
+                    ArchiveExtractor.resolveSafeChild(sourceDir, relPath)
+                  } catch (se: SecurityException) {
+                    warnings.add(se.message ?: "Skipped unsafe path $relPath")
+                    continue
+                  }
+                destFile.parentFile?.mkdirs()
+                copyUriToFile(childUri, destFile)
+                copiedCount++
+                if (copiedCount % 25 == 0) {
+                  onDetailedProgress(
+                    buildProgressSnapshot(
+                      baseDir = projectRoot,
+                      isLargeApkMode = false,
+                      fileName = folderName,
+                      fileSizeBytes = 0L,
+                      stage = ImportStage.EXTRACTING,
+                      extractionPercent = (copiedCount.coerceAtMost(500) * 100 / 500).coerceIn(5, 95),
+                      analysisPercent = 0,
+                      extractedEntries = copiedCount,
+                      currentEntry = relPath,
+                      statusMessage = "Imported $copiedCount files ($relPath)...",
+                    )
+                  )
                 }
-              destFile.parentFile?.mkdirs()
-              copyUriToFile(childUri, destFile)
-              copiedCount++
-              if (copiedCount % 25 == 0) {
-                onProgress("Imported $copiedCount files ($relPath)...")
               }
             }
           }
         }
+
+        traverseTree(docId, "")
+
+        finalizeImportAnalysis(
+          projectId = projectId,
+          projectName = folderName,
+          displayFileName = folderName,
+          archiveSizeBytes = 0L,
+          isLargeApkMode = false,
+          selectiveStats = null,
+          initialFormat = ProjectFormat.SOURCE_DIRECTORY,
+          sourceDir = sourceDir,
+          rustDir = rustDir,
+          initialWarnings = warnings,
+          onDetailedProgress = onDetailedProgress,
+        )
+      } catch (t: Throwable) {
+        runCatching { projectRoot.deleteRecursively() }
+        throw t
       }
-
-      traverseTree(docId, "")
-
-      finalizeImportAnalysis(
-        projectId = projectId,
-        projectName = folderName,
-        initialFormat = ProjectFormat.SOURCE_DIRECTORY,
-        sourceDir = sourceDir,
-        rustDir = rustDir,
-        initialWarnings = warnings,
-        onProgress = onProgress,
-      )
     }
 
   private suspend fun finalizeImportAnalysis(
     projectId: String,
     projectName: String,
+    displayFileName: String,
+    archiveSizeBytes: Long,
+    isLargeApkMode: Boolean,
+    selectiveStats: SelectiveApkStats?,
     initialFormat: ProjectFormat,
     sourceDir: File,
     rustDir: File,
     initialWarnings: MutableList<String>,
-    onProgress: (String) -> Unit,
+    onDetailedProgress: (ImportProgressState) -> Unit,
   ): ImportedProjectBundle {
-    onProgress("Identifying files by signature and content...")
+    onDetailedProgress(
+      buildProgressSnapshot(
+        baseDir = sourceDir,
+        isLargeApkMode = isLargeApkMode,
+        fileName = displayFileName,
+        fileSizeBytes = archiveSizeBytes,
+        stage = ImportStage.ANALYZING_MANIFEST,
+        extractionPercent = 100,
+        analysisPercent = 10,
+        skippedHeavyEntries = selectiveStats?.skippedHeavyEntryCount ?: 0,
+        statusMessage = "Identifying extracted files by magic signature...",
+      )
+    )
+
     val fileEntries = mutableListOf<FileEntryEntity>()
     val languageCounts = mutableMapOf<SourceLanguage, Int>()
-    var totalBytes = 0L
+    var extractedTotalBytes = 0L
     val relPaths = mutableListOf<String>()
 
     sourceDir.walkTopDown().forEach { file ->
@@ -248,7 +619,7 @@ class UniversalImporter(private val context: Context) {
       if (!file.isFile) return@forEach
       val rel = file.relativeTo(sourceDir).path.replace('\\', '/')
       relPaths.add(rel)
-      totalBytes += file.length()
+      extractedTotalBytes += file.length()
       val (lang, isBinary) = FileIdentifier.identifyFile(file, rel)
       languageCounts[lang] = (languageCounts[lang] ?: 0) + 1
 
@@ -268,8 +639,8 @@ class UniversalImporter(private val context: Context) {
       )
     }
 
-    onProgress("Analyzing dependencies & build system...")
-    val (buildSystem, dependencies) = DependencyMapper.analyzeProjectDependencies(sourceDir)
+    val (buildSystem, manifestDependencies) = DependencyMapper.analyzeProjectDependencies(sourceDir)
+    val dependencies = manifestDependencies.toMutableList()
 
     val hasManifest = relPaths.any { it.endsWith("AndroidManifest.xml", ignoreCase = true) }
     val hasDex = relPaths.any { it.endsWith(".dex", ignoreCase = true) }
@@ -307,9 +678,34 @@ class UniversalImporter(private val context: Context) {
 
     var apkReport: ApkInspectionReport? = null
     if (isApkOrAab) {
-      onProgress("Inspecting APK manifest, DEX tables, and native ELF libraries...")
-      apkReport = ApkAnalyzer.analyzeExtractedApk(sourceDir, hasSourceTree = hasSource)
+      apkReport =
+        ApkAnalyzer.analyzeExtractedApk(
+          rootDir = sourceDir,
+          hasSourceTree = hasSource,
+          selectiveStats = selectiveStats,
+        ) { stage, pct, entry ->
+          onDetailedProgress(
+            buildProgressSnapshot(
+              baseDir = sourceDir,
+              isLargeApkMode = isLargeApkMode || (selectiveStats?.largeApkMode == true),
+              fileName = displayFileName,
+              fileSizeBytes = archiveSizeBytes,
+              stage = stage,
+              extractionPercent = 100,
+              analysisPercent = pct,
+              extractedEntries = fileEntries.size,
+              skippedHeavyEntries = selectiveStats?.skippedHeavyEntryCount ?: 0,
+              currentEntry = entry,
+              statusMessage = "${stage.label}: $entry",
+            )
+          )
+        }
       initialWarnings.addAll(apkReport.compatibilityNotes)
+      DexInspector.detectDependenciesFromDex(apkReport.dexFiles).forEach { dexDep ->
+        if (dependencies.none { it.originalDependency == dexDep.originalDependency }) {
+          dependencies.add(dexDep)
+        }
+      }
     }
 
     val strategy = apkReport?.recommendedStrategy ?: ApkStrategy.NON_APK_SOURCE
@@ -343,12 +739,20 @@ class UniversalImporter(private val context: Context) {
     val archSummary =
       when {
         apkReport != null ->
-          "${apkReport.originClassification} | ${apkReport.dexFiles.size} DEX, ${apkReport.nativeLibraries.size} .so libs, ${apkReport.resourceFileCount} resources"
+          buildString {
+            if (apkReport.largeApkMode) append("Large APK Mode • ")
+            append(
+              "${apkReport.originClassification} | ${apkReport.dexFiles.size} DEX, ${apkReport.nativeLibraries.size} .so libs, ${apkReport.resourceFileCount} resources"
+            )
+          }
         buildSystem.contains("Gradle") -> "Android / JVM Gradle Project ($buildSystem)"
         buildSystem.contains("Cargo") -> "Existing Rust / Cargo Workspace"
         else ->
           "Multi-module ${primaryLangs.firstOrNull()?.displayName ?: "Source"} Project ($buildSystem)"
       }
+
+    val reportedTotalBytes =
+      maxOf(extractedTotalBytes, archiveSizeBytes, apkReport?.originalArchiveBytes ?: 0L)
 
     val now = System.currentTimeMillis()
     val entity =
@@ -358,7 +762,7 @@ class UniversalImporter(private val context: Context) {
         originalFormat = resolvedFormat.name,
         detectedLanguages = primaryLangs.joinToString(",") { it.name },
         fileCount = fileEntries.size,
-        totalBytes = totalBytes,
+        totalBytes = reportedTotalBytes,
         buildSystem = buildSystem,
         estimatedComplexity = complexity.name,
         strategy = strategy.name,
@@ -374,6 +778,21 @@ class UniversalImporter(private val context: Context) {
         createdAt = now,
         updatedAt = now,
       )
+
+    onDetailedProgress(
+      buildProgressSnapshot(
+        baseDir = sourceDir,
+        isLargeApkMode = isLargeApkMode || (apkReport?.largeApkMode == true),
+        fileName = displayFileName,
+        fileSizeBytes = reportedTotalBytes,
+        stage = ImportStage.COMPLETED,
+        extractionPercent = 100,
+        analysisPercent = 100,
+        extractedEntries = fileEntries.size,
+        skippedHeavyEntries = apkReport?.skippedHeavyEntryCount ?: 0,
+        statusMessage = "Analysis complete (${fileEntries.size} extracted workspace entries).",
+      )
+    )
 
     return ImportedProjectBundle(
       project = entity,
@@ -401,7 +820,7 @@ class UniversalImporter(private val context: Context) {
 
   private fun copyUriToFile(uri: Uri, dest: File) {
     dest.parentFile?.mkdirs()
-    val buf = ByteArray(16 * 1024)
+    val buf = ByteArray(32 * 1024)
     context.contentResolver.openInputStream(uri)?.use { input ->
       FileOutputStream(dest).use { output ->
         while (true) {
@@ -413,15 +832,39 @@ class UniversalImporter(private val context: Context) {
     }
   }
 
-  private fun resolveDisplayName(uri: Uri): String? {
-    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-      cursor ->
-      if (cursor.moveToFirst()) {
-        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-        if (idx >= 0) return cursor.getString(idx)
+  private fun resolveDisplayName(uri: Uri): String? = resolveDisplayNameAndSize(uri).first
+
+  private fun resolveDisplayNameAndSize(uri: Uri): Pair<String?, Long> {
+    var name: String? = null
+    var size = -1L
+    runCatching {
+      context.contentResolver.query(
+        uri,
+        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+        null,
+        null,
+        null,
+      )?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (nameIdx >= 0) name = cursor.getString(nameIdx)
+          val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+          if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+        }
       }
     }
-    return uri.lastPathSegment?.substringAfterLast('/')
+    if (size < 0L && uri.scheme == "file" && uri.path != null) {
+      size = File(uri.path!!).takeIf { it.exists() }?.length() ?: -1L
+    }
+    if (size < 0L) {
+      size =
+        runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+          }
+          .getOrDefault(-1L)
+    }
+    if (name == null) name = uri.lastPathSegment?.substringAfterLast('/')
+    return name to size
   }
 
   companion object {
@@ -468,6 +911,14 @@ class UniversalImporter(private val context: Context) {
       root.put("hasResourcesArsc", report.hasResourcesArsc)
       root.put("signatures", JSONArray(report.signatureFiles))
       root.put("notes", JSONArray(report.compatibilityNotes))
+      root.put("largeApkMode", report.largeApkMode)
+      root.put("originalArchiveBytes", report.originalArchiveBytes)
+      root.put("extractedWorkspaceBytes", report.extractedWorkspaceBytes)
+      root.put("resourceTotalBytes", report.resourceTotalBytes)
+      root.put("assetTotalBytes", report.assetTotalBytes)
+      root.put("skippedHeavyEntryCount", report.skippedHeavyEntryCount)
+      root.put("abiCompatibilitySummary", report.abiCompatibilitySummary)
+      root.put("detectedDependencies", JSONArray(report.detectedDependencies))
 
       report.manifest?.let { m ->
         root.put(
@@ -591,6 +1042,14 @@ class UniversalImporter(private val context: Context) {
               runCatching { ApkStrategy.valueOf(root.optString("strategy")) }
                 .getOrDefault(ApkStrategy.STRATEGY_B_DEX_BASED),
             compatibilityNotes = jsonArrayToList(root.optJSONArray("notes")),
+            largeApkMode = root.optBoolean("largeApkMode", false),
+            originalArchiveBytes = root.optLong("originalArchiveBytes", 0L),
+            extractedWorkspaceBytes = root.optLong("extractedWorkspaceBytes", 0L),
+            resourceTotalBytes = root.optLong("resourceTotalBytes", 0L),
+            assetTotalBytes = root.optLong("assetTotalBytes", 0L),
+            skippedHeavyEntryCount = root.optInt("skippedHeavyEntryCount", 0),
+            abiCompatibilitySummary = root.optString("abiCompatibilitySummary", ""),
+            detectedDependencies = jsonArrayToList(root.optJSONArray("detectedDependencies")),
           )
         }
         .getOrNull()

@@ -18,6 +18,9 @@ import com.example.data.model.DependencyMapping
 import com.example.data.model.DeviceResources
 import com.example.data.model.DiffLine
 import com.example.data.model.GeminiModelOption
+import com.example.data.model.ImportFailureState
+import com.example.data.model.ImportProgressState
+import com.example.data.model.ImportStage
 import com.example.data.model.MigrationScope
 import com.example.data.model.ProjectFilter
 import com.example.data.model.ProjectSortOrder
@@ -32,7 +35,10 @@ import com.example.engine.converter.DiffEngine
 import com.example.engine.converter.PipelineProgress
 import com.example.engine.export.ExportManager
 import com.example.engine.export.ReadmeGenerator
+import com.example.engine.importer.CorruptedArchiveException
+import com.example.engine.importer.InsufficientStorageException
 import com.example.engine.importer.UniversalImporter
+import com.example.engine.importer.ZipBombDetectedException
 import com.example.engine.toolchain.ToolchainManager
 import java.io.File
 import java.util.UUID
@@ -198,6 +204,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private val _importStatusMessage = MutableStateFlow("")
   val importStatusMessage: StateFlow<String> = _importStatusMessage.asStateFlow()
 
+  private val _importProgressState = MutableStateFlow<ImportProgressState?>(null)
+  val importProgressState: StateFlow<ImportProgressState?> = _importProgressState.asStateFlow()
+
+  private val _importFailureState = MutableStateFlow<ImportFailureState?>(null)
+  val importFailureState: StateFlow<ImportFailureState?> = _importFailureState.asStateFlow()
+
+  private var lastImportUris: List<Uri> = emptyList()
+  private var lastImportTreeUri: Uri? = null
+
   private val _conversionProgress = MutableStateFlow<PipelineProgress?>(null)
   val conversionProgress: StateFlow<PipelineProgress?> = _conversionProgress.asStateFlow()
 
@@ -331,51 +346,134 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun importFiles(uris: List<Uri>, onNavigateToTransform: () -> Unit) {
     if (uris.isEmpty()) return
+    lastImportUris = uris
+    lastImportTreeUri = null
+    _importFailureState.value = null
     importJob?.cancel()
     importJob =
       viewModelScope.launch {
         _isImporting.value = true
         _importStatusMessage.value = "Preparing import..."
+        _importProgressState.value =
+          ImportProgressState(
+            stage = ImportStage.PREFLIGHT,
+            statusMessage = "Preparing import...",
+          )
         try {
           val proj =
-            repository.importUris(uris) { msg -> _importStatusMessage.value = msg }
+            repository.importUrisDetailed(uris) { state ->
+              _importProgressState.value = state
+              _importStatusMessage.value = state.statusMessage
+            }
           selectProject(proj.id)
           refreshSystemStatus()
           _bannerNotice.value = "Imported ${proj.name} (${proj.fileCount} files)."
           onNavigateToTransform()
         } catch (e: CancellationException) {
-          _bannerNotice.value = "Import cancelled."
+          _importFailureState.value = null
+          _bannerNotice.value = "Import cancelled and temporary files cleaned."
         } catch (e: Exception) {
-          _bannerNotice.value = "Import error: ${e.localizedMessage ?: "Unknown failure"}"
+          val failure = mapImportFailure(e)
+          _importFailureState.value = failure
+          _bannerNotice.value = "${failure.title}: ${failure.message}"
         } finally {
           _isImporting.value = false
           _importStatusMessage.value = ""
+          _importProgressState.value = null
         }
       }
   }
 
   fun importDirectoryTree(treeUri: Uri, onNavigateToTransform: () -> Unit) {
+    lastImportTreeUri = treeUri
+    lastImportUris = emptyList()
+    _importFailureState.value = null
     importJob?.cancel()
     importJob =
       viewModelScope.launch {
         _isImporting.value = true
         _importStatusMessage.value = "Scanning directory tree..."
+        _importProgressState.value =
+          ImportProgressState(
+            stage = ImportStage.PREFLIGHT,
+            statusMessage = "Scanning directory tree...",
+          )
         try {
           val proj =
-            repository.importTree(treeUri) { msg -> _importStatusMessage.value = msg }
+            repository.importTreeDetailed(treeUri) { state ->
+              _importProgressState.value = state
+              _importStatusMessage.value = state.statusMessage
+            }
           selectProject(proj.id)
           refreshSystemStatus()
           _bannerNotice.value = "Imported directory ${proj.name} (${proj.fileCount} files)."
           onNavigateToTransform()
         } catch (e: CancellationException) {
+          _importFailureState.value = null
           _bannerNotice.value = "Directory import cancelled."
         } catch (e: Exception) {
-          _bannerNotice.value = "Directory import error: ${e.localizedMessage ?: "Unknown failure"}"
+          val failure = mapImportFailure(e)
+          _importFailureState.value = failure
+          _bannerNotice.value = "${failure.title}: ${failure.message}"
         } finally {
           _isImporting.value = false
           _importStatusMessage.value = ""
+          _importProgressState.value = null
         }
       }
+  }
+
+  fun retryLastImport(onNavigateToTransform: () -> Unit) {
+    when {
+      lastImportUris.isNotEmpty() -> importFiles(lastImportUris, onNavigateToTransform)
+      lastImportTreeUri != null -> importDirectoryTree(lastImportTreeUri!!, onNavigateToTransform)
+      else -> _importFailureState.value = null
+    }
+  }
+
+  fun dismissImportError() {
+    _importFailureState.value = null
+  }
+
+  fun clearCacheForImportRecovery() {
+    viewModelScope.launch {
+      val freed = repository.clearExportCache()
+      refreshSystemStatus()
+      _bannerNotice.value = "Freed ${freed / 1024} KB from export cache."
+    }
+  }
+
+  private fun mapImportFailure(e: Exception): ImportFailureState {
+    val msg = e.localizedMessage ?: "Unknown import failure."
+    return when (e) {
+      is InsufficientStorageException ->
+        ImportFailureState(
+          title = "Insufficient Storage Space",
+          message = msg,
+          isStorageError = true,
+          canRetry = true,
+        )
+      is ZipBombDetectedException ->
+        ImportFailureState(
+          title = "Suspicious Archive Blocked",
+          message = msg,
+          isZipBomb = true,
+          canRetry = false,
+        )
+      is CorruptedArchiveException ->
+        ImportFailureState(
+          title = "Corrupted or Truncated Archive",
+          message = msg,
+          isCorruptedArchive = true,
+          canRetry = true,
+        )
+      else ->
+        ImportFailureState(
+          title = "Import Failed",
+          message = msg,
+          canRetry = lastImportUris.isNotEmpty() || lastImportTreeUri != null,
+        )
+    }
   }
 
   fun cancelImport() {
