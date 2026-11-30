@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Clear
@@ -27,7 +28,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -111,7 +111,7 @@ fun ProjectsScreen(
               onClick = { sortMenuExpanded = true },
               modifier = Modifier.testTag("sort_projects_button"),
             ) {
-              Icon(Icons.Default.Sort, contentDescription = "Sort projects")
+              Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort projects")
             }
             DropdownMenu(
               expanded = sortMenuExpanded,
